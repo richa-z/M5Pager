@@ -8,7 +8,16 @@ extern const char* mainMenuItems[];
 extern const int mainMenuSize;
 
 void drawMainMenu() {
-    drawMenu(mainMenuItems, mainMenuSize, menuIndex);
+    beginScreenFrame();
+    drawSectionTitle("MAIN");
+    const size_t unreadContacts = unreadContactCount();
+    const size_t unreadGroups = unreadGroupCount();
+    for (int i = 0; i < mainMenuSize; i++) {
+        String label = mainMenuItems[i];
+        if (i == 0 && unreadContacts != 0) label += "  (" + String(static_cast<unsigned long>(unreadContacts)) + " new)";
+        if (i == 3 && unreadGroups != 0) label += "  (" + String(static_cast<unsigned long>(unreadGroups)) + " new)";
+        drawCardRow(label, i, i == menuIndex);
+    }
 }
 
 void handleMainMenuInput(int key) {

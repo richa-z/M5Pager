@@ -48,6 +48,7 @@ constexpr const char* WRAP_TAG_KEY = "sk_tag";
 constexpr const char* WRAP_CIPHERTEXT_KEY = "sk_ct";
 constexpr const char* FILESYSTEM_SALT_KEY = "fs_salt";
 constexpr const char* PASSWORD_FAIL_KEY = "pw_fails";
+constexpr const char* HANDSHAKE_COUNTER_KEY = "hs_ctr";
 
 constexpr char KEY_WRAP_AAD[] = "M5PAGER_SK_WRAP_V1";
 constexpr char FILE_AAD[] = "M5PAGER_FILE_V1";
@@ -725,6 +726,25 @@ inline DeviceKeyProvisionState ensureDevicePrivateKey() {
         runtime.filesystemReady = false;
     }
     return runtime.state;
+}
+
+/// @brief Vráti ďalšiu hodnotu monotónneho počítadla handshake ponúk (uložené v NVS).
+/// @note Počítadlo je globálne pre zariadenie, takže prežije aj zmazanie kontaktu. Odpovedajúci
+///       si pamätá najvyššiu prijatú hodnotu a odmietne staršie (prehrané) ponuky.
+/// @param out Nová hodnota (vždy > 0)
+/// @return TRUE pri úspechu, inak FALSE
+inline bool nextHandshakeCounter(uint32_t& out) {
+    nvs_handle_t handle = 0;
+    if (nvs_open(DEVICE_KEY_NAMESPACE, NVS_READWRITE, &handle) != ESP_OK) return false;
+    uint32_t current = 0;
+    if (nvs_get_u32(handle, HANDSHAKE_COUNTER_KEY, &current) != ESP_OK) current = 0;
+    bool ok = current != UINT32_MAX;
+    if (ok) {
+        out = current + 1;
+        ok = nvs_set_u32(handle, HANDSHAKE_COUNTER_KEY, out) == ESP_OK && nvs_commit(handle) == ESP_OK;
+    }
+    nvs_close(handle);
+    return ok;
 }
 
 /// @brief Zamkne zariadenie - vymaže kľúče z RAM.

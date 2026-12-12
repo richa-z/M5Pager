@@ -10,7 +10,7 @@ constexpr uint8_t BROADCAST[6] = {255, 255, 255, 255, 255, 255};
 constexpr size_t HEADER_LEN = 26;
 constexpr size_t MAX_WIRE_LEN = HEADER_LEN + PACKET_MAX_LEN;
 constexpr uint8_t MAX_HOPS = 4;
-constexpr size_t CACHE_SIZE = 64;
+constexpr size_t CACHE_SIZE = 128;
 constexpr unsigned long CACHE_LIFETIME_MS = 15000;
 constexpr uint8_t FRAMES_PER_SECOND = 32;
 
@@ -86,7 +86,7 @@ struct Seen {
     unsigned long received = 0;
 };
 
-enum class Admission { Fresh, Duplicate, Full, Invalid };
+enum class Admission { Fresh, Duplicate, Full, Limited, Invalid };
 
 struct State {
     Seen seen[CACHE_SIZE]{};
@@ -98,6 +98,18 @@ struct State {
     uint32_t expired = 0;
     uint32_t rejected = 0;
     uint32_t limited = 0;
+
+    void clear() {
+        for (auto& entry : seen) entry = Seen{};
+        rateWindow = 0;
+        windowCount = 0;
+        forwarded = 0;
+        delivered = 0;
+        duplicates = 0;
+        expired = 0;
+        rejected = 0;
+        limited = 0;
+    }
 
     Admission remember(const uint8_t* wire, size_t length, unsigned long now) {
         if (wire == nullptr || length > MAX_WIRE_LEN || length < HEADER_LEN) return Admission::Invalid;
@@ -113,6 +125,7 @@ struct State {
             if (!entry.active && available == nullptr) available = &entry;
         }
         if (available == nullptr) return Admission::Full;
+        if (!allow(now)) return Admission::Limited;
         available->active = true;
         available->received = now;
         memcpy(available->digest, digest, sizeof(digest));

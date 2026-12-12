@@ -41,26 +41,40 @@ inline bool transmit(const uint8_t* destination, const uint8_t* source,
     return submitted;
 }
 
+/// Fragments are unauthenticated until the whole payload decrypts, so slot allocation must never
+/// let a sender (or someone spoofing its MAC) lock other traffic out:
+///  - each sender owns at most one slot (honest senders have one delivery in flight at a time);
+///    a new message ID or a different part count from the same sender replaces that slot;
+///  - when every slot is busy, the least recently updated one is evicted instead of refusing
+///    the new message. Callers deliver single-part messages without using a slot at all.
 inline IncomingAssembly* selectAssembly(IncomingAssembly* slots, const uint8_t* source,
                                         const MessageStruct& packet, unsigned long now) {
+    IncomingAssembly* sameSender = nullptr;
     IncomingAssembly* available = nullptr;
+    IncomingAssembly* oldest = nullptr;
     for (uint8_t slotIndex = 0; slotIndex < REASSEMBLY_SLOTS; slotIndex++) {
         IncomingAssembly& candidate = slots[slotIndex];
         if (candidate.active && now - candidate.lastPacketMs > ASSEMBLY_TIMEOUT_MS) resetAssembly(candidate);
-        if (candidate.active && memcmp(candidate.from, source, 6) == 0 &&
-            candidate.message_id == packet.message_id) {
-            return candidate.expected_parts == packet.split_size ? &candidate : nullptr;
+        if (!candidate.active) {
+            if (available == nullptr) available = &candidate;
+            continue;
         }
-        if (!candidate.active && available == nullptr) available = &candidate;
+        if (memcmp(candidate.from, source, 6) == 0) {
+            if (candidate.message_id == packet.message_id && candidate.expected_parts == packet.split_size) return &candidate;
+            if (sameSender == nullptr) sameSender = &candidate;
+            continue;
+        }
+        if (oldest == nullptr || now - candidate.lastPacketMs > now - oldest->lastPacketMs) oldest = &candidate;
     }
-    if (available == nullptr) return nullptr;
-    resetAssembly(*available);
-    available->active = true;
-    memcpy(available->from, source, 6);
-    available->message_id = packet.message_id;
-    available->expected_parts = packet.split_size;
-    available->lastPacketMs = now;
-    return available;
+    IncomingAssembly* selected = sameSender != nullptr ? sameSender : (available != nullptr ? available : oldest);
+    if (selected == nullptr) return nullptr;
+    resetAssembly(*selected);
+    selected->active = true;
+    memcpy(selected->from, source, 6);
+    selected->message_id = packet.message_id;
+    selected->expected_parts = packet.split_size;
+    selected->lastPacketMs = now;
+    return selected;
 }
 
 }

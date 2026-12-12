@@ -90,7 +90,14 @@ void drawGroupsMenu() {
         const int first = (menuIndex / 3) * 3;
         for (int index = first; index < count && index < first + 3; index++) {
             JsonObject record = groups[groupIdAt(index)].as<JsonObject>();
-            drawCardRow(record["name"].as<String>() + " / " + record["state"].as<String>(), index - first, index == menuIndex);
+            String label = record["name"].as<String>();
+            if (hasGroupInvitation(record)) {
+                label = "INVITE  " + label;
+            } else {
+                if (hasUnreadMessages(record)) label = "NEW  " + label;
+                label += " / " + record["state"].as<String>();
+            }
+            drawCardRow(label, index - first, index == menuIndex);
         }
     }
     drawHintLine("Enter open | N new | Back return", 121);
@@ -457,7 +464,7 @@ void drawGroupMember() {
 
 void handleGroupMember(int key) { if (key == KEY_BACKSPACE) currentMenu = MENU_GROUP_MANAGE; }
 
-void refreshGroupsUi() {
+bool refreshGroupsUi() {
     if (currentMenu == MENU_GROUPS) drawGroupsMenu();
     else if (currentMenu == MENU_GROUP_CHAT) drawGroupChat();
     else if (currentMenu == MENU_GROUP_MANAGE) drawGroupManage();
@@ -466,4 +473,6 @@ void refreshGroupsUi() {
     else if (currentMenu == MENU_GROUP_DELIVERY) drawGroupDelivery();
     else if (currentMenu == MENU_GROUP_INFO) drawGroupInfo();
     else if (currentMenu == MENU_GROUP_MEMBER) drawGroupMember();
+    else return false;
+    return true;
 }

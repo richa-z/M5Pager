@@ -352,6 +352,8 @@ inline String digest(const String& text) {
 
 inline bool commit(JsonDocument& store, JsonDocument& transaction) {
     if (!save(transaction)) return false;
+    // The next transaction must fit alongside the saved document in the shared pool.
+    transaction.shrinkToFit();
     store = std::move(transaction);
     return true;
 }
@@ -612,7 +614,8 @@ inline bool applyControl(JsonDocument& store, DynamicJsonDocument& contacts,
 }
 
 inline bool applyMessage(JsonDocument& store, DynamicJsonDocument& contacts,
-                         const String& source, const String& payload, String& affected) {
+                         const String& source, const String& payload, String& affected,
+                         const String& visibleGroup) {
     if (payload.length() > MessageCrypto::MAX_APPLICATION_PAYLOAD) return false;
     Document wire(2048);
     if (deserializeJson(wire, payload.c_str(), payload.length(), DeserializationOption::NestingLimit(4)) != DeserializationError::Ok) return false;
@@ -663,6 +666,7 @@ inline bool applyMessage(JsonDocument& store, DynamicJsonDocument& contacts,
     entry["hash"] = hash;
     updated["rx_sequence"][source] = wire["seq"];
     if (!appendHistory(updated, source, logical, text, "received")) return false;
+    if (id != visibleGroup) updated["unread"] = true;
     JsonArray history = updated["history"].as<JsonArray>();
     history[history.size() - 1]["epoch"] = wire["epoch"];
     history[history.size() - 1]["sequence"] = wire["seq"];

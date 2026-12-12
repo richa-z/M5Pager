@@ -28,6 +28,17 @@ enum SettingsRow {
 
 extern int messageScroll;
 
+size_t unreadContactCount();
+size_t unreadGroupCount();
+
+inline bool hasUnreadMessages(JsonObjectConst conversation) {
+    return conversation["unread"] | false;
+}
+
+inline bool hasGroupInvitation(JsonObjectConst group) {
+    return strcmp(group["state"] | "", "invited") == 0;
+}
+
 constexpr int UI_TOPBAR_HEIGHT = 12;
 constexpr int UI_TOPBAR_TEXT_Y = 2;
 constexpr int UI_CONTENT_TOP_Y = UI_TOPBAR_HEIGHT + 2;
@@ -130,6 +141,8 @@ inline void drawTopbar() {
     String left = getTopbarTimeText();
     String center = getTopbarUsernameText();
     String right = getTopbarBatteryText();
+    const size_t unread = unreadContactCount() + unreadGroupCount();
+    const String alert = unread == 0 ? String() : "New " + String(static_cast<unsigned long>(unread));
 
     int leftW = M5Cardputer.Display.textWidth(left);
     int rightW = M5Cardputer.Display.textWidth(right);
@@ -138,7 +151,8 @@ inline void drawTopbar() {
     int rightX = max(pad, width - pad - rightW);
 
     int middleLeft = leftX + leftW + 6;
-    int middleRight = rightX - 6;
+    int alertX = alert.length() == 0 ? rightX : rightX - 6 - M5Cardputer.Display.textWidth(alert);
+    int middleRight = alertX - 6;
     int middleWidth = middleRight - middleLeft;
     if (middleWidth < 0) middleWidth = 0;
 
@@ -156,6 +170,12 @@ inline void drawTopbar() {
 
     M5Cardputer.Display.setCursor(rightX, UI_TOPBAR_TEXT_Y);
     M5Cardputer.Display.print(right);
+
+    if (alert.length() > 0) {
+        M5Cardputer.Display.setTextColor(uiAccentColor(), barBg);
+        M5Cardputer.Display.setCursor(alertX, UI_TOPBAR_TEXT_Y);
+        M5Cardputer.Display.print(alert);
+    }
 }
 
 /// @brief Začne nový rámec pre vykreslovánie obsahu, vyčistí obrazovku a nakreslí hornú lištu.
@@ -292,18 +312,6 @@ void drawSeparator() {
     M5Cardputer.Display.setCursor(0, y + 3);
 }
 
-/// @brief Nakreslí ponuku s danými možnosťami a zvýrazní vybratú možnosť.
-/// @param items Pole možností menu
-/// @param itemCount Počet možností
-/// @param selectedIdx Index vybranej možnosti
-inline void drawMenu(const char* items[], int itemCount, int selectedIdx = 0) {
-    beginScreenFrame();
-    drawSectionTitle("MAIN");
-    for (size_t i = 0; i < itemCount; i++) {
-        drawCardRow(items[i], i, i == selectedIdx);
-    }
-}
-
 /// @brief Nakreslí zoznam kontaktov.
 /// @param contacts JSON dokument obsahujúci kontakty
 /// @param selectedIdx Index vybratého kontaktu
@@ -312,31 +320,34 @@ String drawContacts(DynamicJsonDocument& contacts, int selectedIdx = 0) {
     beginScreenFrame();
     drawSectionTitle("CONTACTS");
 
-    //meno je kluc
-    int counter = 0;
-    int contactCount = 0;
-    String temp = "";
-    for (JsonPair kvp : contacts.as<JsonObject>()) {
-        contactCount++;
-    }
-
-    for (JsonPair kvp : contacts.as<JsonObject>()) {
-        if (counter == selectedIdx) {
-            temp = String(kvp.key().c_str());
+    constexpr int rowsPerPage = 4;
+    JsonObjectConst entries = contacts.as<JsonObjectConst>();
+    contactsSize = static_cast<int>(entries.size());
+    const int first = (selectedIdx / rowsPerPage) * rowsPerPage;
+    const int end = first + rowsPerPage;
+    String selection;
+    int index = 0;
+    for (JsonPairConst entry : entries) {
+        if (index >= end) break;
+        if (index >= first) {
+            if (index == selectedIdx) selection = entry.key().c_str();
+            String name = entry.value()["username"] | "";
+            if (hasUnreadMessages(entry.value().as<JsonObjectConst>())) name = "NEW  " + name;
+            drawCardRow(name, index - first, index == selectedIdx);
         }
-        String name = kvp.value()["username"] | "";
-        drawCardRow(name, counter, counter == selectedIdx);
-        counter++;
+        index++;
     }
 
-    contactsSize = contactCount;
-
-    if (selectedIdx == contactCount) {
-        temp = "ADD_CONTACT_BTN";
+    if (contactsSize >= first && contactsSize < end) {
+        if (selectedIdx == contactsSize) selection = "ADD_CONTACT_BTN";
+        drawCardRow("+ Add Contact", contactsSize - first, selectedIdx == contactsSize);
     }
-    drawCardRow("+ Add Contact", contactCount, selectedIdx == contactCount);
-
-    return temp;
+    String hint = ";/. Move | Enter open | BKSP back";
+    if (contactsSize >= rowsPerPage) {
+        hint = ";/. Move | Enter | BKSP  " + String(first / rowsPerPage + 1) + "/" + String(contactsSize / rowsPerPage + 1);
+    }
+    drawHintLine(hint, 121);
+    return selection;
 }
 
 /// @brief Nakreslí správy pre vybratý kontakt.
@@ -444,7 +455,8 @@ void changeUsername(String newUsername) {
 /// @param direction Smer správy ("in" alebo "out")
 /// @param text Obsah správy
 /// @return TRUE, ak bola správa úspešne pridaná, inak FALSE
-bool appendMessage(DynamicJsonDocument& contacts, const String& contactKey, const char* direction, const char* text) {
+bool appendMessage(DynamicJsonDocument& contacts, const String& contactKey, const char* direction, const char* text,
+                   bool unread = false) {
     if (!contacts.containsKey(contactKey)) return false;
 
     JsonObject contact = contacts[contactKey];
@@ -463,6 +475,7 @@ bool appendMessage(DynamicJsonDocument& contacts, const String& contactKey, cons
 
     msg["type"] = direction;
     msg["text"] = text;
+    if (unread) contact["unread"] = true;
 
     if (contacts.overflowed()) {
         messages.remove(messages.size() - 1);
