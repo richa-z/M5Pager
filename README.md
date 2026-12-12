@@ -23,7 +23,7 @@ You need at least two of them to actually message anyone.
 
 ## How the crypto works (short version)
 
-- Every device derives a long-term **X25519** identity key from a private key stored in the ESP32's encrypted NVS. That private key is wrapped with a key derived from your password via **PBKDF2** (200k iterations).
+- Every device derives a long-term **X25519** identity key from a private key stored in the ESP32's NVS. That private key is wrapped with a key derived from your password via **PBKDF2** (200k iterations). The default build does **not** enable flash/NVS encryption or secure boot, so someone holding the device can dump flash and brute-force a weak password offline — use a long passphrase and treat a lost pager as compromised.
 - When you first message a contact, the two devices run an **X25519 handshake** using ephemeral keys to agree on a shared secret — this is what gives you forward secrecy.
 - From there, messages are encrypted with **AES-256-GCM** and a **ratcheting** chain key that advances every message, so keys aren't reused. There's a per-message counter and a skipped-message window to handle out-of-order or dropped packets and to reject replays.
 - Each session has a short **fingerprint** you can compare out-of-band to check you're not being MITM'd.

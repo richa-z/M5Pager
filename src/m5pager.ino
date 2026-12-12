@@ -142,9 +142,56 @@ unsigned long nextAliveBroadcast = 0;
 constexpr unsigned long IDLE_LOCK_TIMEOUT_MS = 5UL * 60UL * 1000UL;
 unsigned long lastActivityMs = 0;
 
+size_t unreadContactCount() {
+    size_t count = 0;
+    for (JsonPairConst contact : contacts.as<JsonObjectConst>()) {
+        if (hasUnreadMessages(contact.value().as<JsonObjectConst>())) count++;
+    }
+    return count;
+}
+
+size_t unreadGroupCount() {
+    size_t count = 0;
+    for (JsonPairConst entry : groups.as<JsonObjectConst>()) {
+        const JsonObjectConst group = entry.value().as<JsonObjectConst>();
+        if (hasUnreadMessages(group) || hasGroupInvitation(group)) count++;
+    }
+    return count;
+}
+
+bool viewingLatestDirectChat() {
+    return currentMenu == MENU_MESSAGE && messageScroll == 0;
+}
+
+bool viewingLatestGroupChat() {
+    return currentMenu == MENU_GROUP_CHAT && groupScroll == 0 && !isTypingGroup && !groupReviewRequired &&
+           !hasGroupInvitation(groups[selectedGroup].as<JsonObjectConst>());
+}
+
+void markVisibleConversationRead() {
+    const bool direct = viewingLatestDirectChat();
+    if (!direct && !viewingLatestGroupChat()) return;
+
+    JsonObject conversation = direct ? contacts[selectedContact].as<JsonObject>() : groups[selectedGroup].as<JsonObject>();
+    if (!hasUnreadMessages(conversation)) return;
+
+    conversation["unread"] = false;
+    const bool saved = direct ? saveContacts(contacts, "/m5pager/contacts.json") : Groups::save(groups);
+    if (saved) {
+        drawTopbar();
+        return;
+    }
+
+    conversation["unread"] = true;
+    menus[currentMenu].draw();
+    showErrorToast("Could not mark as read");
+    menus[currentMenu].draw();
+}
+
 PeerAuth::Pending pendingExchange;
 PeerAuth::Budget inboundBudget;
 PeerAuth::Budget handshakeBudget;
+PeerAuth::Budget pendingHandshakeBudget;
 String pairingContact;
 unsigned long pairingStartedMs = 0;
 String verificationSnapshot;
@@ -160,7 +207,8 @@ bool pairingAllowed(const String& contact) {
 }
 
 bool armPeerPairing(const String& contact) {
-    if (!contacts.containsKey(contact) || pendingExchange.active || awaitingAck) return false;
+    if (!contacts.containsKey(contact) ||
+        (pendingExchange.active && pendingExchange.initiator && !pendingExchange.completed)) return false;
     pairingContact = contact;
     pairingStartedMs = millis();
     return true;
@@ -214,7 +262,7 @@ void loadNetworkPreferences() {
     discoveryEnabled = config["discovery_enabled"] | false;
     meshEnabled = config["mesh_enabled"] | false;
     nearby = Discovery::State{};
-    meshState = Mesh::State{};
+    meshState.clear();
     nextAliveBroadcast = millis();
 }
 
@@ -230,7 +278,7 @@ bool setNetworkPreference(bool discovery, bool enabled) {
         nextAliveBroadcast = millis();
     } else {
         meshEnabled = enabled;
-        meshState = Mesh::State{};
+        meshState.clear();
     }
     return true;
 }
@@ -398,20 +446,46 @@ bool sendPeerBytes(PacketType type, const uint8_t* destination, uint16_t identif
     return encoded != 0 && sendApplicationPacket(destination, wire, encoded);
 }
 
+/// @brief Uloží výsledok výmeny kľúčov.
+/// @note Iniciátor s existujúcou reláciou nové reťazce len pripraví (next_*) a naďalej používa
+///       starú reláciu, kým odpovedajúci nepotvrdí prechod. Odpovedajúci pri prechode ponechá
+///       starý prijímací reťazec ako prev_rx_chain pre správy, ktoré iniciátor poslal pred prechodom.
 bool commitPeerExchange(const PeerAuth::Frame& peerFrame, bool initiator) {
+    const String contact = pendingExchange.contact;
     DynamicJsonDocument transaction(contacts.capacity());
-    if (!transaction.set(contacts) ||
-        !MessageCrypto::completeHandshake(transaction, pendingExchange.contact,
+    if (!transaction.set(contacts)) return false;
+    const bool existing = MessageCrypto::hasReadySession(transaction, contact);
+    const bool stage = initiator && existing;
+    const bool replacing = !initiator && existing;
+    const String previousRx = transaction[contact]["keys"]["rx_chain"] | "";
+    const uint32_t previousRxCounter = transaction[contact]["keys"]["rx_counter"] | 0UL;
+    // If our own earlier re-key is still staged, the peer may already be sending on those chains.
+    const String stagedRx = transaction[contact]["keys"]["next_rx_chain"] | "";
+    const uint32_t stagedRxCounter = transaction[contact]["keys"]["next_rx_counter"] | 0UL;
+    if (!MessageCrypto::completeHandshake(transaction, contact,
             MessageCrypto::bytesToHex(peerFrame.publicKey(), 32),
             MessageCrypto::bytesToHex(peerFrame.ephemeral(), 32),
-            pendingExchange.ephemeralPrivate, initiator)) return false;
-    transaction[pendingExchange.contact].remove("receipts");
-    transaction[pendingExchange.contact]["keys"]["last_handshake_nonce"] =
-        MessageCrypto::bytesToHex(pendingExchange.offer.bytes + 67, 16);
+            pendingExchange.ephemeralPrivate, initiator, stage)) return false;
+    JsonObject keys = transaction[contact]["keys"].as<JsonObject>();
+    if (replacing) {
+        keys["prev_rx_chain"] = previousRx;
+        keys["prev_rx_counter"] = previousRxCounter;
+        if (stagedRx.length() == MessageCrypto::CHAIN_KEY_LEN * 2) {
+            keys["alt_rx_chain"] = stagedRx;
+            keys["alt_rx_counter"] = stagedRxCounter;
+        } else {
+            keys.remove("alt_rx_chain");
+            keys.remove("alt_rx_counter");
+        }
+    } else if (!existing) {
+        transaction[contact].remove("receipts");
+    }
+    keys["last_handshake_nonce"] = MessageCrypto::bytesToHex(pendingExchange.offer.bytes + 67, 16);
     if (transaction.overflowed() || !saveContacts(transaction, "/m5pager/contacts.json")) return false;
     contacts = std::move(transaction);
     Security::secureZero(pendingExchange.ephemeralPrivate, sizeof(pendingExchange.ephemeralPrivate));
     pendingExchange.completed = true;
+    pendingExchange.confirmed = false;
     pendingExchange.attempts = 0;
     pendingExchange.lastSent = millis();
     pairingContact = "";
@@ -421,21 +495,43 @@ bool commitPeerExchange(const PeerAuth::Frame& peerFrame, bool initiator) {
     return true;
 }
 
+/// @brief Vypočíta potvrdzovací tag (P_EXCH_OK). Smer určuje poradie source/destination
+///        v transkripte, takže potvrdenie iniciátora a odpovedajúceho sa nedajú zameniť.
+bool peerConfirmationTag(const uint8_t source[6], const uint8_t destination[6], uint8_t output[32]) {
+    const uint8_t* peerPublic = pendingExchange.initiator ? pendingExchange.reply.publicKey() : pendingExchange.offer.publicKey();
+    return PeerAuth::computeTag(pendingExchange.reply, peerPublic, source, destination,
+        pendingExchange.identifier, P_EXCH_OK, &pendingExchange.offer, output);
+}
+
 bool sendPeerConfirmation() {
     pendingExchange.lastSent = millis();
     pendingExchange.attempts++;
     uint8_t own[6];
     uint8_t tag[32]{};
     esp_read_mac(own, ESP_MAC_WIFI_STA);
-    const bool valid = PeerAuth::computeTag(pendingExchange.reply, pendingExchange.reply.publicKey(),
-        own, pendingExchange.peer, pendingExchange.identifier, P_EXCH_OK, &pendingExchange.offer, tag) &&
+    const bool valid = peerConfirmationTag(own, pendingExchange.peer, tag) &&
         sendPeerBytes(P_EXCH_OK, pendingExchange.peer, pendingExchange.identifier, tag, sizeof(tag));
     Security::secureZero(tag, sizeof(tag));
     return valid;
 }
 
+/// @brief Aktivuje pripravené reťazce iniciátora po potvrdení od odpovedajúceho.
+bool promoteStagedPeerSession(const String& contact) {
+    if (!contacts[contact]["keys"].containsKey("next_tx_chain")) return true;
+    DynamicJsonDocument transaction(contacts.capacity());
+    if (!transaction.set(contacts) || !MessageCrypto::promoteStagedSession(transaction, contact) ||
+        transaction.overflowed() || !saveContacts(transaction, "/m5pager/contacts.json")) return false;
+    contacts = std::move(transaction);
+    return true;
+}
+
+bool exchangeInFlight() {
+    return pendingExchange.active && pendingExchange.initiator && !pendingExchange.completed;
+}
+
 bool requestKeyExchange(const char* contactMac) {
-    if (contactMac == nullptr || pendingExchange.active || awaitingAck || groupTransferBusy()) return false;
+    if (contactMac == nullptr || (pendingExchange.active && !pendingExchange.completed) ||
+        awaitingAck || groupTransferBusy()) return false;
     uint8_t peer[6];
     if (!parseMacAddress(contactMac, peer) || !Mesh::unicast(peer)) return false;
     const String contact = findContactKeyByMac(contacts, String(contactMac));
@@ -443,6 +539,8 @@ bool requestKeyExchange(const char* contactMac) {
     uint8_t own[6];
     esp_read_mac(own, ESP_MAC_WIFI_STA);
     if (memcmp(own, peer, 6) == 0) return false;
+    uint32_t offerCounter = 0;
+    if (!Security::nextHandshakeCounter(offerCounter)) return false;
     clearPendingExchange();
     pendingExchange.contact = contact;
     pendingExchange.identifier = nextControlMessageId();
@@ -451,7 +549,7 @@ bool requestKeyExchange(const char* contactMac) {
     pendingExchange.lastSent = millis();
     pendingExchange.attempts = 1;
     memcpy(pendingExchange.peer, peer, 6);
-    bool valid = PeerAuth::create(pendingExchange.offer, pendingExchange.ephemeralPrivate);
+    bool valid = PeerAuth::create(pendingExchange.offer, pendingExchange.ephemeralPrivate, offerCounter);
     const String expected = MessageCrypto::expectedPeerIdentity(contacts, contact);
     if (valid && expected.length() != 0) {
         uint8_t peerPublic[32]{};
@@ -469,7 +567,7 @@ bool requestKeyExchange(const char* contactMac) {
 
 bool verifyPeerIdentity(const String& contact, const String& displayedFingerprint) {
     if (!MessageCrypto::hasReadySession(contacts, contact) ||
-        (pendingExchange.active && !pendingExchange.completed) ||
+        (pendingExchange.active && !pendingExchange.completed && pendingExchange.contact == contact) ||
         (contacts[contact]["keys"]["handshake_version"] | 0) != 5 ||
         displayedFingerprint.length() != MessageCrypto::FINGERPRINT_BYTES * 2 ||
         MessageCrypto::getSessionFingerprint(contacts, contact) != displayedFingerprint) return false;
@@ -490,24 +588,34 @@ bool verifyPeerIdentity(const String& contact, const String& displayedFingerprin
 
 void handleKeyExchangePacket(const uint8_t* source, const MessageStruct& packet) {
     if (pendingExchange.active && millis() - pendingExchange.started >= PeerAuth::TIMEOUT_MS) clearPendingExchange();
-    if (awaitingAck) return;
     const String contact = findContactKeyByMac(contacts, macToString(source));
     if (contact.length() == 0 || packet.split_size != 1 || packet.split_index != 0 ||
-        (packet.message_id & MESSAGE_ID_CONTROL_FLAG) == 0 || !handshakeBudget.allow(millis(), 2)) return;
+        (packet.message_id & MESSAGE_ID_CONTROL_FLAG) == 0) return;
     uint8_t own[6];
     esp_read_mac(own, ESP_MAC_WIFI_STA);
     if (memcmp(source, own, 6) == 0) return;
     const bool matchesPending = pendingExchange.active && pendingExchange.contact == contact &&
         pendingExchange.identifier == packet.message_id && memcmp(pendingExchange.peer, source, 6) == 0;
+    // Frames for the exchange in progress get their own budget, so junk handshake frames spoofed
+    // from a contact's MAC cannot starve the legitimate response/confirmation.
+    if (!(matchesPending ? pendingHandshakeBudget.allow(millis(), 4) : handshakeBudget.allow(millis(), 2))) return;
 
     if (packet.type == P_EXCH_OK) {
-        if (!matchesPending || pendingExchange.initiator || pendingExchange.completed || packet.data_len != 32) return;
+        if (!matchesPending || packet.data_len != 32) return;
+        if (pendingExchange.initiator && (!pendingExchange.completed || pendingExchange.confirmed)) return;
         uint8_t expected[32]{};
-        const bool valid = PeerAuth::computeTag(pendingExchange.reply, pendingExchange.offer.publicKey(),
-            source, own, packet.message_id, P_EXCH_OK, &pendingExchange.offer, expected) &&
+        const bool valid = peerConfirmationTag(source, own, expected) &&
             MessageCrypto::equalBytes(expected, reinterpret_cast<const uint8_t*>(packet.msg), sizeof(expected));
         Security::secureZero(expected, sizeof(expected));
-        if (valid) commitPeerExchange(pendingExchange.offer, false);
+        if (!valid) return;
+        if (pendingExchange.initiator) {
+            // The responder proved it switched; start using the staged chains.
+            if (promoteStagedPeerSession(contact)) pendingExchange.confirmed = true;
+        } else if (!pendingExchange.completed) {
+            if (commitPeerExchange(pendingExchange.offer, false)) sendPeerConfirmation();
+        } else {
+            sendPeerConfirmation();  // the initiator missed our confirmation
+        }
     } else {
         PeerAuth::Frame frame;
         if (!PeerAuth::parse(packet, frame) ||
@@ -515,28 +623,45 @@ void handleKeyExchangePacket(const uint8_t* source, const MessageStruct& packet)
         if (packet.type == P_ACK_EXCH) {
             if (!matchesPending || !pendingExchange.initiator) return;
             if (pendingExchange.completed) {
-                if (MessageCrypto::equalBytes(frame.bytes, pendingExchange.reply.bytes, PeerAuth::FRAME_LEN)) sendPeerConfirmation();
+                if (!pendingExchange.confirmed &&
+                    MessageCrypto::equalBytes(frame.bytes, pendingExchange.reply.bytes, PeerAuth::FRAME_LEN)) sendPeerConfirmation();
                 return;
             }
             if (!PeerAuth::verify(frame, source, own, packet.message_id, P_ACK_EXCH, &pendingExchange.offer)) return;
             pendingExchange.reply = frame;
             if (commitPeerExchange(frame, true)) sendPeerConfirmation();
         } else if (packet.type == P_INIT_EXCH) {
-            if (pendingExchange.active) {
-                if (matchesPending && !pendingExchange.initiator &&
-                    MessageCrypto::equalBytes(frame.bytes, pendingExchange.offer.bytes, PeerAuth::FRAME_LEN)) {
+            if (matchesPending && !pendingExchange.initiator &&
+                MessageCrypto::equalBytes(frame.bytes, pendingExchange.offer.bytes, PeerAuth::FRAME_LEN)) {
+                if (!pendingExchange.completed) {
                     sendPeerBytes(P_ACK_EXCH, source, packet.message_id, pendingExchange.reply.bytes, PeerAuth::FRAME_LEN);
                 }
                 return;
             }
+            // Only an initiator still waiting for its response keeps the exchange slot. A responder
+            // that has not committed yet, or any completed exchange, yields to a new authenticated offer.
+            if (exchangeInFlight()) return;
             const bool verified = MessageCrypto::hasVerifiedSession(contacts, contact);
             const String knownIdentity = MessageCrypto::expectedPeerIdentity(contacts, contact);
             if (!verified && !pairingAllowed(contact)) return;
-            if (knownIdentity.length() != 0 || frame.bytes[2] == PeerAuth::AUTHENTICATED) {
+            const bool authenticated = knownIdentity.length() != 0 || frame.bytes[2] == PeerAuth::AUTHENTICATED;
+            if (authenticated) {
                 if (!PeerAuth::verify(frame, source, own, packet.message_id, P_INIT_EXCH)) return;
             } else if (!MessageCrypto::isAllZero(frame.tag(), 32)) return;
             const String previousNonce = contacts[contact]["keys"]["last_handshake_nonce"] | "";
             if (previousNonce == MessageCrypto::bytesToHex(frame.bytes + 67, 16)) return;
+            if (authenticated) {
+                // Replay protection: authenticated offers must carry a counter above every offer
+                // already accepted from this contact.
+                const uint32_t counter = PeerAuth::offerCounter(frame);
+                const uint32_t highest = contacts[contact]["keys"]["peer_offer_counter"] | 0UL;
+                if (counter <= highest) return;
+                DynamicJsonDocument transaction(contacts.capacity());
+                if (!transaction.set(contacts)) return;
+                transaction[contact]["keys"]["peer_offer_counter"] = counter;
+                if (transaction.overflowed() || !saveContacts(transaction, "/m5pager/contacts.json")) return;
+                contacts = std::move(transaction);
+            }
             clearPendingExchange();
             pendingExchange.contact = contact;
             pendingExchange.identifier = packet.message_id;
@@ -567,7 +692,6 @@ uint16_t beginApplicationDelivery(const uint8_t* destination, const String& cont
     if (awaitingAck || destination == nullptr || text.length() == 0 ||
         text.length() > MessageCrypto::MAX_APPLICATION_PAYLOAD ||
         (kind == MessageCrypto::ContentKind::Text && text.length() > MAX_MESSAGE_TEXT_LEN) ||
-        (pendingExchange.active && !pendingExchange.completed) ||
         !MessageCrypto::hasVerifiedSession(contacts, contact) || !addOrRefreshPeer(destination)) return 0;
     uint8_t expected[6];
     if (!parseMacAddress(contact.c_str(), expected) || memcmp(expected, destination, 6) != 0) return 0;
@@ -654,7 +778,11 @@ void processInboundPacket(const uint8_t *mac_addr, const MessageStruct& pkt) {
                     if (!transaction.set(contacts) ||
                         !appendMessage(transaction, contactKey, "out", pendingOutgoingText.c_str())) return;
                     contacts = std::move(transaction);
-                } else if (!finishGroupTransfer(true)) return;
+                } else if (!finishGroupTransfer(true)) {
+                    resetGroupDelivery();
+                    refreshGroupsUi();
+                    return;
+                }
                 pendingOutgoingKind = MessageCrypto::ContentKind::Text;
                 awaitingAck = false;
                 pendingDelivery = Delivery::Pending{};
@@ -688,41 +816,46 @@ void processInboundPacket(const uint8_t *mac_addr, const MessageStruct& pkt) {
     const String senderMac = macToString(mac_addr);
     const String contactKey = findContactKeyByMac(contacts, senderMac);
     if (contactKey.length() == 0 || !MessageCrypto::hasVerifiedSession(contacts, contactKey)) return;
-    unsigned long now = millis();
-    IncomingAssembly* selected = Delivery::selectAssembly(assemblies, mac_addr, pkt, now);
-    if (selected == nullptr) return;
-    IncomingAssembly& assembly = *selected;
-    assembly.lastPacketMs = now;
-
-    if (pkt.split_index >= assembly.expected_parts) return;
-
-    if (!assembly.received[pkt.split_index]) {
-        assembly.received[pkt.split_index] = true;
-        assembly.partLen[pkt.split_index] = pkt.data_len;
-        memcpy(assembly.data + (pkt.split_index * MSG_CHUNK_SIZE), pkt.msg, pkt.data_len);
-    }
-
-    bool complete = assembly.expected_parts > 0;
-    for (uint8_t i = 0; i < assembly.expected_parts; i++) {
-        if (!assembly.received[i]) {
-            complete = false;
-            break;
-        }
-    }
-
-    if (!complete) return;
-
-    size_t totalLen = 0;
-    for (uint8_t i = 0; i < assembly.expected_parts; i++) {
-        totalLen += assembly.partLen[i];
-    }
-
     String payload;
-    payload.reserve(totalLen);
-    for (size_t i = 0; i < totalLen; i++) {
-        payload += assembly.data[i];
+    if (pkt.split_size == 1) {
+        // Single-part messages never occupy a shared reassembly slot (see Delivery::selectAssembly).
+        payload = packetPayloadToString(pkt);
+    } else {
+        unsigned long now = millis();
+        IncomingAssembly* selected = Delivery::selectAssembly(assemblies, mac_addr, pkt, now);
+        if (selected == nullptr) return;
+        IncomingAssembly& assembly = *selected;
+        assembly.lastPacketMs = now;
+
+        if (pkt.split_index >= assembly.expected_parts) return;
+
+        if (!assembly.received[pkt.split_index]) {
+            assembly.received[pkt.split_index] = true;
+            assembly.partLen[pkt.split_index] = pkt.data_len;
+            memcpy(assembly.data + (pkt.split_index * MSG_CHUNK_SIZE), pkt.msg, pkt.data_len);
+        }
+
+        bool complete = assembly.expected_parts > 0;
+        for (uint8_t i = 0; i < assembly.expected_parts; i++) {
+            if (!assembly.received[i]) {
+                complete = false;
+                break;
+            }
+        }
+
+        if (!complete) return;
+
+        size_t totalLen = 0;
+        for (uint8_t i = 0; i < assembly.expected_parts; i++) {
+            totalLen += assembly.partLen[i];
+        }
+
+        payload.reserve(totalLen);
+        for (size_t i = 0; i < totalLen; i++) {
+            payload += assembly.data[i];
+        }
+        resetAssembly(assembly);
     }
-    resetAssembly(assembly);
 
     uint8_t digest[32];
     if (mbedtls_md(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256),
@@ -743,6 +876,14 @@ void processInboundPacket(const uint8_t *mac_addr, const MessageStruct& pkt) {
     MessageCrypto::ContentKind kind;
     if (!MessageCrypto::decryptPayload(transaction, contactKey, payload, plaintext, receipt, pkt.message_id, &kind)) return;
     if (kind == MessageCrypto::ContentKind::Text && plaintext.length() > MAX_MESSAGE_TEXT_LEN) return;
+    if (kind == MessageCrypto::ContentKind::Text) {
+        // The keyboard only produces printable ASCII; neutralise control/non-ASCII bytes so a peer
+        // cannot inject newlines or raw bytes into the chat layout.
+        for (size_t index = 0; index < plaintext.length(); index++) {
+            const uint8_t byte = static_cast<uint8_t>(plaintext[index]);
+            if (byte < 32 || byte > 126) plaintext[index] = '?';
+        }
+    }
     JsonArray savedReceipts = transaction[contactKey]["receipts"].as<JsonArray>();
     if (savedReceipts.isNull()) savedReceipts = transaction[contactKey].createNestedArray("receipts");
     while (savedReceipts.size() >= Delivery::RECEIPT_CACHE_SIZE) savedReceipts.remove(0);
@@ -752,23 +893,31 @@ void processInboundPacket(const uint8_t *mac_addr, const MessageStruct& pkt) {
     accepted["receipt"] = receipt;
     if (transaction.overflowed()) return;
     if (kind == MessageCrypto::ContentKind::Text) {
-        if (!appendMessage(transaction, contactKey, "in", plaintext.c_str())) return;
+        const bool unread = !viewingLatestDirectChat() || contactKey != selectedContact;
+        if (!appendMessage(transaction, contactKey, "in", plaintext.c_str(), unread)) return;
     } else {
         String affected;
         const String source = macToString(mac_addr);
+        const String visibleGroup = viewingLatestGroupChat() ? selectedGroup : String();
         const bool applied = kind == MessageCrypto::ContentKind::GroupControl
             ? Groups::applyControl(groups, contacts, source, plaintext, affected)
-            : Groups::applyMessage(groups, contacts, source, plaintext, affected);
+            : Groups::applyMessage(groups, contacts, source, plaintext, affected, visibleGroup);
         if (!applied) return;
-        refreshGroupsUi();
-        if (!saveContacts(transaction, "/m5pager/contacts.json")) return;
+        const bool savedReceipt = saveContacts(transaction, "/m5pager/contacts.json");
+        // The group update is durable even if saving the pairwise receipt fails.
+        if (affected.length() != 0 && !refreshGroupsUi()) {
+            if (currentMenu == MENU_MAIN) drawMainMenu();
+            else drawTopbar();
+        }
+        if (!savedReceipt) return;
     }
     contacts = std::move(transaction);
     sendMessageAck(mac_addr, pkt.message_id, receipt);
 
-    if (currentMenu == MENU_MESSAGE && senderMac.equalsIgnoreCase(selectedContact)) {
-        drawMessageMenu();
-    }
+    if (kind != MessageCrypto::ContentKind::Text) return;
+    if (currentMenu == MENU_MAIN || currentMenu == MENU_CONTACTS ||
+        (currentMenu == MENU_MESSAGE && contactKey == selectedContact)) menus[currentMenu].draw();
+    else drawTopbar();
 }
 
 /*
@@ -785,7 +934,7 @@ void lockDevice() {
     pendingOutgoingKind = MessageCrypto::ContentKind::Text;
     Security::lockRuntimeKeys();
     nearby = Discovery::State{};
-    meshState = Mesh::State{};
+    meshState.clear();
     discoveryEnabled = false;
     meshEnabled = false;
 
@@ -873,7 +1022,6 @@ void processRadioFrame(const uint8_t* previousHop, const uint8_t* wire, size_t l
         return;
     }
     if (!meshEnabled) return;
-    if (!meshState.allow(millis())) { meshState.limited++; return; }
     Mesh::Frame frame;
     if (!Mesh::unicast(previousHop) || !Mesh::decode(wire, length, frame)) { meshState.rejected++; return; }
     uint8_t own[6];
@@ -1086,6 +1234,15 @@ void loop() {
       return;
   }
 
+  if (currentMenu != previousMenu) {
+      menuIndex = 0;
+      previousMenu = currentMenu;
+      menus[currentMenu].draw();
+      delay(150);
+  }
+  if (key != 0) markVisibleConversationRead();
+  if (currentMenu == MENU_NETWORK) drawNetworkStatus();
+
   if (pendingExchange.active && millis() - pendingExchange.started > PeerAuth::TIMEOUT_MS) {
       clearPendingExchange();
   }
@@ -1095,7 +1252,7 @@ void loop() {
   }
   if (pendingExchange.active && pendingExchange.attempts < 4 &&
       millis() - pendingExchange.lastSent >= 2000) {
-      if (pendingExchange.initiator && pendingExchange.completed) {
+      if (pendingExchange.initiator && pendingExchange.completed && !pendingExchange.confirmed) {
           sendPeerConfirmation();
       } else if (!pendingExchange.completed) {
           pendingExchange.lastSent = millis();
@@ -1127,12 +1284,4 @@ void loop() {
             drawMessageMenu();
         }
     }
-
-  if (currentMenu != previousMenu) {
-      M5Cardputer.Display.fillScreen(uiBgColor());
-      menus[currentMenu].draw();
-      previousMenu = currentMenu;
-      menuIndex = 0;
-      delay(150);
-  }
 }

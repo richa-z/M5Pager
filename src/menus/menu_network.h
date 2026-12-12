@@ -1,23 +1,45 @@
 #pragma once
 
+#include <WiFi.h>
 #include "gui_handlers.h"
 #include "transport/discovery.h"
 
 extern bool discoveryEnabled;
 extern bool meshEnabled;
+extern bool isAP;
 extern Discovery::State nearby;
 extern int menuIndex;
 bool setNetworkPreference(bool discovery, bool enabled);
 bool enrollNearby(size_t selected);
 
+const char* renderedNetworkStatus = "";
+
+const char* getNetworkStatus() {
+#ifdef ARDUINO_ARCH_ESP32
+    const bool joined = WiFi.status() == WL_CONNECTED;
+    if (isAP) return joined ? "Wi-Fi: hosting and joined" : "Wi-Fi: hosting access point";
+    return joined ? "Wi-Fi: joined access point" : "Wi-Fi: station disconnected";
+#else
+    return "Radio: simulated";
+#endif
+}
+
+void drawNetworkStatus(bool force = false) {
+    const char* status = getNetworkStatus();
+    if (!force && strcmp(status, renderedNetworkStatus) == 0) return;
+    renderedNetworkStatus = status;
+    M5Cardputer.Display.fillRect(0, 120, M5Cardputer.Display.width(), 14, uiBgColor());
+    drawHintLine(status, 121);
+}
+
 void drawNetworkMenu() {
     beginScreenFrame();
     drawSectionTitle("NETWORK / PRIVACY");
-    drawCardRow(String("Discovery: ") + (discoveryEnabled ? "ON" : "OFF"), 0, menuIndex == 0);
+    drawCardRow(String("Public discovery: ") + (discoveryEnabled ? "ON" : "OFF"), 0, menuIndex == 0);
     drawCardRow(String("Mesh / relay: ") + (meshEnabled ? "ON" : "OFF"), 1, menuIndex == 1);
     drawCardRow("Nearby pagers (unverified)", 2, menuIndex == 2);
     drawCardRow("Back", 3, menuIndex == 3);
-    drawHintLine("Beacons are public. Verify peers.", 121);
+    drawNetworkStatus(true);
 }
 
 void drawNearbyMenu() {

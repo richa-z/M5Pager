@@ -21,14 +21,23 @@ struct Frame {
     const uint8_t* tag() const { return bytes + BODY_LEN; }
 };
 
-inline bool create(Frame& frame, uint8_t privateKey[32]) {
+/// @param counter Offers (INIT) carry a device-wide monotonic counter in the first four bytes of the
+///        16-byte challenge (inside the authenticated body). Responders reject offers whose counter
+///        is not above the highest one already accepted from that contact, so old captured offers
+///        cannot be replayed. Responses pass 0 and use a fully random challenge.
+inline bool create(Frame& frame, uint8_t privateKey[32], uint32_t counter = 0) {
     frame = Frame{};
     frame.bytes[0] = 'K';
     frame.bytes[1] = '5';
     esp_fill_random(frame.bytes + 67, 16);
+    if (counter != 0) MessageCrypto::writeCounterLE(frame.bytes + 67, counter);
     return MessageCrypto::getOwnPublicKey(frame.publicKey()) &&
            MessageCrypto::generateEphemeralKeypair(privateKey, frame.bytes + 35) &&
            !MessageCrypto::isAllZero(frame.bytes + 67, 16);
+}
+
+inline uint32_t offerCounter(const Frame& frame) {
+    return MessageCrypto::readCounterLE(frame.bytes + 67);
 }
 
 inline bool parse(const MessageStruct& packet, Frame& frame) {
@@ -84,6 +93,7 @@ struct Pending {
     bool active = false;
     bool initiator = false;
     bool completed = false;
+    bool confirmed = false;  // initiator: responder proved it committed the new session
     uint16_t identifier = 0;
     uint8_t peer[6]{};
     uint8_t ephemeralPrivate[32]{};
@@ -99,6 +109,7 @@ struct Pending {
         active = false;
         initiator = false;
         completed = false;
+        confirmed = false;
         identifier = 0;
         memset(peer, 0, sizeof(peer));
         contact = "";

@@ -498,12 +498,17 @@ inline String expectedPeerIdentity(DynamicJsonDocument& contacts, const String& 
     return pinned.length() == 0 ? String(keys["x25519_peer_pub"] | "") : pinned;
 }
 
+/// @param stage TRUE: re-key initiator with a working session. The new chains are only saved as
+///        next_tx_chain/next_rx_chain and the current session stays in use until the responder
+///        proves it committed (its confirmation, or a message under next_rx_chain). This prevents a
+///        lost/suppressed confirmation from silently desynchronising a verified session.
 inline bool completeHandshake(DynamicJsonDocument& contacts,
                               const String& contactKey,
                               const String& peerStaticHex,
                               const String& peerEphemeralHex,
                               const uint8_t ownEphemeralPrivate[X25519_KEY_LEN],
-                              bool isInitiator) {
+                              bool isInitiator,
+                              bool stage = false) {
     if (!acceptsPeerIdentity(contacts, contactKey, peerStaticHex)) return false;
     uint8_t peerStatic[X25519_KEY_LEN];
     uint8_t peerEphemeral[X25519_KEY_LEN];
@@ -542,8 +547,16 @@ inline bool completeHandshake(DynamicJsonDocument& contacts,
                                    dhEphemeral, chainI2R, chainR2I);
     }
 
-    if (ok) {
+    if (ok && stage) {
         JsonObject keys = ensureKeyObject(contacts, contactKey);
+        keys["next_tx_chain"] = bytesToHex(isInitiator ? chainI2R : chainR2I, CHAIN_KEY_LEN);
+        keys["next_rx_chain"] = bytesToHex(isInitiator ? chainR2I : chainI2R, CHAIN_KEY_LEN);
+        keys["next_rx_counter"] = 0;
+    } else if (ok) {
+        JsonObject keys = ensureKeyObject(contacts, contactKey);
+        keys.remove("next_tx_chain");
+        keys.remove("next_rx_chain");
+        keys.remove("next_rx_counter");
 
         keys["status"] = "ready";
         keys["handshake_version"] = 5;
@@ -576,6 +589,32 @@ inline bool completeHandshake(DynamicJsonDocument& contacts,
     Security::secureZero(chainI2R, sizeof(chainI2R));
     Security::secureZero(chainR2I, sizeof(chainR2I));
     return ok;
+}
+
+/// @brief Aktivuje pripravené (staged) reťazce iniciátora po potvrdení od protistrany.
+/// @return TRUE, ak boli reťazce aktivované
+inline bool promoteStagedSession(DynamicJsonDocument& contacts, const String& contactKey) {
+    if (!contacts.containsKey(contactKey)) return false;
+    JsonObject keys = contacts[contactKey]["keys"].as<JsonObject>();
+    const String nextTx = keys["next_tx_chain"] | "";
+    const String nextRx = keys["next_rx_chain"] | "";
+    const uint32_t nextRxCounter = keys["next_rx_counter"] | 0UL;
+    if (nextTx.length() != CHAIN_KEY_LEN * 2 || nextRx.length() != CHAIN_KEY_LEN * 2) return false;
+    // Keep the old receive chain for messages the peer sent before it switched.
+    const String previousRx = keys["rx_chain"] | "";
+    const uint32_t previousRxCounter = keys["rx_counter"] | 0UL;
+    if (previousRx.length() == CHAIN_KEY_LEN * 2) {
+        keys["prev_rx_chain"] = previousRx;
+        keys["prev_rx_counter"] = previousRxCounter;
+    }
+    keys["tx_chain"] = nextTx;
+    keys["tx_counter"] = 0;
+    keys["rx_chain"] = nextRx;
+    keys["rx_counter"] = nextRxCounter;
+    keys.remove("next_tx_chain");
+    keys.remove("next_rx_chain");
+    keys.remove("next_rx_counter");
+    return true;
 }
 
 /// @brief Skontroluje, či existuje pripravená relácia s daným kontaktom.
@@ -799,46 +838,32 @@ inline bool encryptPayload(DynamicJsonDocument& contacts,
     return ok;
 }
 
-/// @brief Dešifruje správu pomocou AES-GCM.
-/// @param contacts JSON dokument obsahujúci kontakty
-/// @param contactKey Kľúč kontaktu
-/// @param encodedPayload Zašifrovaný payload v base64
-/// @param outPlaintext String pre uloženie dešifrovaného textu
-/// @return TRUE, ak bola správa úspešne dešifrovaná, inak FALSE
-inline bool decryptPayload(DynamicJsonDocument& contacts,
-                           const String& contactKey,
-                           const String& encodedPayload,
-                           String& outPlaintext,
-                           String& outReceipt,
-                           uint16_t messageId, ContentKind* outKind = nullptr) {
-    uint8_t chain[CHAIN_KEY_LEN];
-    if (!loadChain(contacts, contactKey, "rx_chain", chain)) return false;
-
+/// @brief Dešifruje blob jedným konkrétnym prijímacím reťazcom. Pri úspechu posunie reťazec
+///        a počítadlo v keys[chainField]/keys[counterField]; pri neúspechu nič nemení.
+inline bool decryptWithChain(JsonObject keys,
+                             const char* chainField,
+                             const char* counterField,
+                             const uint8_t* blob,
+                             size_t blobLen,
+                             uint16_t messageId,
+                             ContentKind* outKind,
+                             String& outPlaintext,
+                             String& outReceipt) {
     constexpr size_t overheadLen = Security::GCM_IV_LEN + Security::GCM_TAG_LEN + MESSAGE_COUNTER_LEN;
-
-    uint8_t* blob = nullptr;
-    size_t blobLen = 0;
-    bool ok = base64Decode(encodedPayload, blob, blobLen);
-    if (!ok || blobLen < overheadLen) {
-        if (blob != nullptr) free(blob);
-        Security::secureZero(chain, sizeof(chain));
-        return false;
-    }
+    const String chainHex = keys[chainField] | "";
+    uint8_t chain[CHAIN_KEY_LEN];
+    if (blob == nullptr || blobLen < overheadLen || !hexToBytes(chainHex, chain, CHAIN_KEY_LEN)) return false;
 
     const uint8_t* iv = blob;
     const uint8_t* tag = blob + Security::GCM_IV_LEN;
-    const uint8_t* counterField = tag + Security::GCM_TAG_LEN;
-    const uint8_t* ciphertext = counterField + MESSAGE_COUNTER_LEN;
-    size_t ciphertextLen = blobLen - overheadLen;
+    const uint8_t* counterField_ = tag + Security::GCM_TAG_LEN;
+    const uint8_t* ciphertext = counterField_ + MESSAGE_COUNTER_LEN;
+    const size_t ciphertextLen = blobLen - overheadLen;
 
-    uint32_t counter = readCounterLE(counterField);
-    JsonObject keys = contacts[contactKey]["keys"].as<JsonObject>();
-    uint32_t lastSeen = keys["rx_counter"] | 0UL;
-
-    uint32_t skipped = counter - lastSeen - 1;
+    const uint32_t counter = readCounterLE(counterField_);
+    const uint32_t lastSeen = keys[counterField] | 0UL;
+    const uint32_t skipped = counter - lastSeen - 1;
     if (counter <= lastSeen || skipped > MAX_SKIPPED_MESSAGES) {
-        Security::secureZero(blob, blobLen);
-        free(blob);
         Security::secureZero(chain, sizeof(chain));
         return false;
     }
@@ -846,8 +871,6 @@ inline bool decryptPayload(DynamicJsonDocument& contacts,
     uint8_t aesKey[AES_KEY_LEN];
     uint8_t nextChain[CHAIN_KEY_LEN];
     if (!ratchetSkip(chain, skipped) || !ratchetStep(chain, aesKey, nextChain)) {
-        Security::secureZero(blob, blobLen);
-        free(blob);
         Security::secureZero(chain, sizeof(chain));
         Security::secureZero(aesKey, sizeof(aesKey));
         Security::secureZero(nextChain, sizeof(nextChain));
@@ -856,8 +879,6 @@ inline bool decryptPayload(DynamicJsonDocument& contacts,
 
     uint8_t* plaintext = static_cast<uint8_t*>(malloc(ciphertextLen + 1));
     if (plaintext == nullptr) {
-        Security::secureZero(blob, blobLen);
-        free(blob);
         Security::secureZero(chain, sizeof(chain));
         Security::secureZero(aesKey, sizeof(aesKey));
         Security::secureZero(nextChain, sizeof(nextChain));
@@ -867,14 +888,7 @@ inline bool decryptPayload(DynamicJsonDocument& contacts,
     uint8_t aad[MESSAGE_AAD_LEN];
     buildMessageAad(counter, messageId, aad);
 
-    ok = Security::aesGcmDecrypt(aesKey,
-                                 ciphertext,
-                                 ciphertextLen,
-                                 aad,
-                                 sizeof(aad),
-                                 iv,
-                                 tag,
-                                 plaintext);
+    bool ok = Security::aesGcmDecrypt(aesKey, ciphertext, ciphertextLen, aad, sizeof(aad), iv, tag, plaintext);
     if (ok) {
         if (ciphertextLen < PAD_LENGTH_PREFIX) {
             ok = false;
@@ -895,8 +909,8 @@ inline bool decryptPayload(DynamicJsonDocument& contacts,
                     ok = false;
                 } else {
                     if (outKind != nullptr) *outKind = static_cast<ContentKind>(kind);
-                    keys["rx_chain"] = bytesToHex(nextChain, CHAIN_KEY_LEN);
-                    keys["rx_counter"] = counter;
+                    keys[chainField] = bytesToHex(nextChain, CHAIN_KEY_LEN);
+                    keys[counterField] = counter;
                 }
             }
         }
@@ -904,12 +918,57 @@ inline bool decryptPayload(DynamicJsonDocument& contacts,
 
     Security::secureZero(plaintext, ciphertextLen + 1);
     free(plaintext);
-    Security::secureZero(blob, blobLen);
-    free(blob);
     Security::secureZero(chain, sizeof(chain));
     Security::secureZero(aesKey, sizeof(aesKey));
     Security::secureZero(nextChain, sizeof(nextChain));
     return ok;
 }
 
-} 
+/// @brief Dešifruje správu pomocou AES-GCM.
+/// @note Počas prekľúčovania skúša až štyri prijímacie reťazce:
+///       rx_chain (aktuálny), prev_rx_chain (starý reťazec, kým protistrana neprejde),
+///       alt_rx_chain (náš ešte nepotvrdený staged reťazec, keď medzitým prebehla ďalšia výmena)
+///       a next_rx_chain (iniciátor: nový reťazec; prvá správa pod ním
+///       dokazuje, že protistrana prešla, a reťazce sa aktivujú).
+/// @param contacts JSON dokument obsahujúci kontakty
+/// @param contactKey Kľúč kontaktu
+/// @param encodedPayload Zašifrovaný payload v base64
+/// @param outPlaintext String pre uloženie dešifrovaného textu
+/// @return TRUE, ak bola správa úspešne dešifrovaná, inak FALSE
+inline bool decryptPayload(DynamicJsonDocument& contacts,
+                           const String& contactKey,
+                           const String& encodedPayload,
+                           String& outPlaintext,
+                           String& outReceipt,
+                           uint16_t messageId, ContentKind* outKind = nullptr) {
+    if (!hasVerifiedSession(contacts, contactKey)) return false;
+    JsonObject keys = contacts[contactKey]["keys"].as<JsonObject>();
+
+    uint8_t* blob = nullptr;
+    size_t blobLen = 0;
+    if (!base64Decode(encodedPayload, blob, blobLen)) return false;
+
+    bool ok = decryptWithChain(keys, "rx_chain", "rx_counter", blob, blobLen, messageId, outKind, outPlaintext, outReceipt);
+    if (ok) {
+        // Peer is sending under our current chain, so it no longer uses the older ones.
+        keys.remove("prev_rx_chain");
+        keys.remove("prev_rx_counter");
+        keys.remove("alt_rx_chain");
+        keys.remove("alt_rx_counter");
+    } else if (keys.containsKey("prev_rx_chain")) {
+        ok = decryptWithChain(keys, "prev_rx_chain", "prev_rx_counter", blob, blobLen, messageId, outKind, outPlaintext, outReceipt);
+    }
+    if (!ok && keys.containsKey("alt_rx_chain")) {
+        ok = decryptWithChain(keys, "alt_rx_chain", "alt_rx_counter", blob, blobLen, messageId, outKind, outPlaintext, outReceipt);
+    }
+    if (!ok && keys.containsKey("next_rx_chain")) {
+        ok = decryptWithChain(keys, "next_rx_chain", "next_rx_counter", blob, blobLen, messageId, outKind, outPlaintext, outReceipt) &&
+             promoteStagedSession(contacts, contactKey);
+    }
+
+    Security::secureZero(blob, blobLen);
+    free(blob);
+    return ok;
+}
+
+}

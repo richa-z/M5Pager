@@ -109,7 +109,7 @@ bool addGroupTarget(GroupBatch& batch, const String& mac, const String& payload,
 }
 
 bool groupMutationBusy() {
-    return groupTransferBusy() || awaitingAck || (pendingExchange.active && !pendingExchange.completed);
+    return groupTransferBusy() || awaitingAck;
 }
 
 bool editGroupMember(const String& id, const String& mac, bool adding, bool closing) {
@@ -258,6 +258,7 @@ bool clearGroupHistory(const String& id) {
     if (!transaction.set(groups)) return false;
     transaction[id].remove("history");
     transaction[id].createNestedArray("history");
+    transaction[id].remove("unread");
     return commitGroupTransaction(transaction);
 }
 
@@ -364,7 +365,7 @@ void tickGroupTransfer() {
             return;
         }
     }
-    if (groupStorageFault || awaitingAck || (pendingExchange.active && !pendingExchange.completed) ||
+    if (groupStorageFault || awaitingAck ||
         static_cast<int32_t>(millis() - nextGroupDispatchMs) < 0) return;
     if (!groupBatch.active && !prepareNextGroupJob()) return;
     const GroupTarget& target = groupBatch.targets[groupBatch.next];
